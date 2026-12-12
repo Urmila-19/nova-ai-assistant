@@ -1,0 +1,37 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Dependencies & Virtual Environments
+node_modules/
+vendor/
+.venv/
+venv/
+env/
+
+# Python Caches & Local NLTK Data
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+chatbot-nlp-service/nltk_data/
+
+# Databases, User Uploads & Logs
+*.sqlite
+*.sqlite3
+*.db
+chatbot-nlp-service/storage/
+chatbot-backend/storage/app/nova_docs/
+*.log
+
+# Expo / Build Caches & Submission Archives
+.expo/
+dist/
+build/
+Nova_AI_Assistant_Submission/
+Nova_AI_Assistant_Internship_Submission.zip
+.DS_Store
+Thumbs.db

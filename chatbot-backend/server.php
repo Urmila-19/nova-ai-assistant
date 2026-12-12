@@ -1,14 +1,31 @@
 <?php
 /**
- * Nova AI Assistant - High-Performance Backend Server
+ * Nova AI Assistant - High-Performance OOP Backend Server
  * Compatible with PHP 8.0+ / 8.1 / 8.2 / 8.3 / 8.4
- * 
+ *
  * Run with: php -S 127.0.0.1:8000 server.php
  */
 
-// Enable error reporting
 error_reporting(E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED);
 ini_set('display_errors', '0');
+
+// Autoload App\Services classes cleanly
+spl_autoload_register(function (string $class): void {
+    $prefix = 'App\\';
+    if (str_starts_with($class, $prefix)) {
+        $rel = str_replace('\\', DIRECTORY_SEPARATOR, substr($class, strlen($prefix)));
+        $path = __DIR__ . DIRECTORY_SEPARATOR . 'app' . DIRECTORY_SEPARATOR . $rel . '.php';
+        if (file_exists($path)) {
+            require_once $path;
+        }
+    }
+});
+
+use App\Services\ChatLogger;
+use App\Services\ChatManager;
+use App\Services\DocumentService;
+use App\Services\GroqAIClient;
+use App\Services\NLPClient;
 
 // Load .env variables
 $envFile = __DIR__ . '/.env';
@@ -29,7 +46,7 @@ if (file_exists($envFile)) {
     }
 }
 
-// ─── Handle CORS Preflight and Headers ──────────────────────────────────────────
+// ─── CORS Preflight and Headers ───────────────────────────────────────────────
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, Accept, Origin');
@@ -43,308 +60,407 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
 $uri = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
 $method = $_SERVER['REQUEST_METHOD'];
 
-// Helper function to send JSON response
-function sendJson($data, $statusCode = 200) {
+function sendJson(array $data, int $statusCode = 200): void
+{
     header('Content-Type: application/json; charset=utf-8');
     http_response_code($statusCode);
-    echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    $json = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+    if ($json === false) {
+        http_response_code(500);
+        echo '{"status":"error","error":"Internal JSON serialization error."}';
+        exit;
+    }
+    echo $json;
     exit;
 }
 
-// ─── Available AI Models ────────────────────────────────────────────────────────
+function getRequestInput(): array
+{
+    $contentType = $_SERVER['CONTENT_TYPE'] ?? '';
+    $raw = file_get_contents('php://input');
+    $trimmed = trim((string)$raw);
+
+    if (stripos($contentType, 'application/json') !== false || ($trimmed !== '' && ($trimmed[0] === '{' || $trimmed[0] === '['))) {
+        if ($trimmed === '') {
+            return [];
+        }
+        $decoded = json_decode($trimmed, true);
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($decoded)) {
+            sendJson([
+                'status' => 'error',
+                'error' => 'Malformed JSON request body: ' . json_last_error_msg(),
+                'reply' => '⚠️ Invalid JSON request payload sent to server.',
+            ], 400);
+        }
+        return $decoded;
+    }
+    return $_POST ?: [];
+}
+
+function getDbConnection(): PDO
+{
+    $dbPath = __DIR__ . '/database/database.sqlite';
+    if (!file_exists($dbPath)) {
+        @touch($dbPath);
+    }
+    $pdo = new PDO('sqlite:' . $dbPath);
+    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    $pdo->exec("CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        email TEXT UNIQUE NOT NULL,
+        google_id TEXT UNIQUE,
+        avatar_url TEXT,
+        password TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )");
+    return $pdo;
+}
+
 $AVAILABLE_MODELS = [
     [
         'id' => 'openai/gpt-oss-120b',
         'name' => 'GPT-OSS 120B (Deep Reasoning)',
         'description' => 'Flagship 120B parameter model. Superb logic, coding, and comprehension.',
         'speed' => 'Fast',
-        'context_window' => 128000
+        'context_window' => 128000,
     ],
     [
         'id' => 'qwen/qwen3.6-27b',
         'name' => 'Qwen 3.6 27B (Versatile & Multilingual)',
         'description' => 'High-accuracy reasoning and outstanding multilingual support.',
         'speed' => 'Ultra Fast',
-        'context_window' => 128000
+        'context_window' => 128000,
     ],
     [
         'id' => 'openai/gpt-oss-20b',
         'name' => 'GPT-OSS 20B (Instant & Lightweight)',
         'description' => 'Lightning fast responses with high conversational agility.',
         'speed' => 'Blazing Fast',
-        'context_window' => 128000
+        'context_window' => 128000,
     ],
     [
         'id' => 'groq/compound',
         'name' => 'Groq Compound AI',
         'description' => 'Multi-expert reasoning for balanced problem solving.',
         'speed' => 'Fast',
-        'context_window' => 64000
-    ]
+        'context_window' => 64000,
+    ],
 ];
 
-// ─── Route: Health Check (GET /api/health or GET /health or GET /) ─────────────
+// ─── Health Check ─────────────────────────────────────────────────────────────
 if ($uri === '/api/health' || $uri === '/health' || $uri === '/api/ping' || $uri === '/') {
-    $apiKey = getenv('GROQ_API_KEY') ?: ($env['GROQ_API_KEY'] ?? '');
-    $hasKey = !empty($apiKey) && str_starts_with($apiKey, 'gsk_');
-    
+    $ai = new GroqAIClient();
+    $nlp = new NLPClient();
     sendJson([
         'status' => 'online',
         'app' => 'Nova AI Assistant Backend',
-        'version' => '2.0.0',
+        'version' => '3.0.0',
         'php_version' => PHP_VERSION,
-        'groq_configured' => $hasKey,
+        'groq_configured' => $ai->isConfigured(),
+        'nlp_service_online' => $nlp->isHealthy(),
+        'supported_documents' => ['pdf', 'docx', 'txt'],
         'timestamp' => time(),
         'default_model' => 'openai/gpt-oss-120b',
-        'available_models' => $AVAILABLE_MODELS
+        'available_models' => $AVAILABLE_MODELS,
     ]);
 }
 
-// ─── Route: List Models (GET /api/models) ──────────────────────────────────────
+// ─── List Models ──────────────────────────────────────────────────────────────
 if ($uri === '/api/models' || $uri === '/models') {
     sendJson([
         'models' => $AVAILABLE_MODELS,
-        'default' => 'openai/gpt-oss-120b'
+        'default' => 'openai/gpt-oss-120b',
     ]);
 }
 
-// ─── Document Text Extraction Helpers ──────────────────────────────────────────
-function extractDocxText($filePath) {
-    $content = '';
-    if (!class_exists('ZipArchive')) {
-        return "[DOCX: ZipArchive not available in PHP runtime]";
+// ─── NLP Analyze ──────────────────────────────────────────────────────────────
+if ($uri === '/api/nlp/analyze') {
+    if ($method !== 'POST') sendJson(['error' => 'Method not allowed'], 405);
+    $data = getRequestInput();
+    $text = trim((string)($data['text'] ?? ''));
+    if ($text === '') {
+        sendJson(['status' => 'error', 'message' => 'Text is required for NLP analysis.'], 400);
     }
-    $zip = new ZipArchive();
-    if ($zip->open($filePath) === TRUE) {
-        if (($index = $zip->locateName('word/document.xml')) !== FALSE) {
-            $data = $zip->getFromIndex($index);
-            // Strip XML tags and retain text
-            $cleanXml = strip_tags($data);
-            $cleanXml = preg_replace('/\s+/', ' ', $cleanXml);
-            $content = trim($cleanXml);
-        }
-        $zip->close();
-    }
-    return !empty($content) ? $content : "[DOCX text extraction completed with minimal text]";
+    $nlp = new NLPClient();
+    sendJson([
+        'status' => 'success',
+        'analysis' => $nlp->analyze($text, (bool)($data['has_document'] ?? false)),
+    ]);
 }
 
-function extractPdfText($filePath) {
-    $content = @file_get_contents($filePath);
-    if (!$content) return "[PDF: Unable to read file]";
+// ─── Document Upload ──────────────────────────────────────────────────────────
+if ($uri === '/api/documents/upload') {
+    if ($method !== 'POST') sendJson(['error' => 'Method not allowed'], 405);
 
-    $text = '';
-    if (preg_match_all('/stream[\r\n]+(.*?)[\r\n]+endstream/s', $content, $matches)) {
-        foreach ($matches[1] as $stream) {
-            $uncompressed = @gzuncompress($stream);
-            if ($uncompressed !== false) {
-                $stream = $uncompressed;
-            }
-            if (preg_match_all('/\((.*?)\)\s*T[jJ]/s', $stream, $tMatches)) {
-                $text .= implode(' ', $tMatches[1]) . "\n";
-            } elseif (preg_match_all('/\[(.*?)\]\s*TJ/s', $stream, $tjMatches)) {
-                foreach ($tjMatches[1] as $tj) {
-                    if (preg_match_all('/\((.*?)\)/s', $tj, $subMatches)) {
-                        $text .= implode('', $subMatches[1]) . ' ';
-                    }
-                }
-                $text .= "\n";
-            }
-        }
+    $userId = trim((string)($_POST['user_id'] ?? 'guest')) ?: 'guest';
+    $sessionId = trim((string)($_POST['session_id'] ?? 'default')) ?: 'default';
+
+    if (empty($_FILES['file']) || $_FILES['file']['error'] !== UPLOAD_ERR_OK) {
+        $errCode = $_FILES['file']['error'] ?? -1;
+        sendJson([
+            'status' => 'error',
+            'message' => $errCode === UPLOAD_ERR_INI_SIZE || $errCode === UPLOAD_ERR_FORM_SIZE
+                ? 'Uploaded file exceeds server upload size limit.'
+                : 'Please select a valid PDF, DOCX, or TXT file to upload.',
+        ], 400);
     }
-    
-    $text = trim(preg_replace('/\s+/', ' ', $text));
-    if (!empty($text)) {
-        return $text;
+
+    $docService = new DocumentService();
+    $res = $docService->uploadDocument(
+        $userId,
+        $sessionId,
+        $_FILES['file']['tmp_name'],
+        $_FILES['file']['name']
+    );
+
+    if (!$res['ok']) {
+        sendJson(['status' => 'error', 'message' => $res['message']], $res['status_code']);
     }
-    return "[PDF file attached: " . basename($filePath) . " - Document attached successfully]";
+
+    sendJson([
+        'status' => 'success',
+        'message' => 'Document uploaded and processed successfully.',
+        'document' => $res['document'],
+    ], 200);
 }
 
-// ─── Route: Chat Completion (POST /api/chat) ───────────────────────────────────
+// ─── Document Status ──────────────────────────────────────────────────────────
+if ($uri === '/api/documents/status') {
+    $userId = trim((string)($_GET['user_id'] ?? 'guest')) ?: 'guest';
+    $sessionId = trim((string)($_GET['session_id'] ?? 'default')) ?: 'default';
+    $docService = new DocumentService();
+    sendJson($docService->getStatus($userId, $sessionId));
+}
+
+// ─── Document Remove ──────────────────────────────────────────────────────────
+if ($uri === '/api/documents/remove') {
+    if ($method !== 'POST') sendJson(['error' => 'Method not allowed'], 405);
+    $data = getRequestInput();
+    $userId = trim((string)($data['user_id'] ?? 'guest')) ?: 'guest';
+    $sessionId = trim((string)($data['session_id'] ?? 'default')) ?: 'default';
+    $docService = new DocumentService();
+    $deleted = $docService->deleteDocument($userId, $sessionId);
+    sendJson(['status' => 'success', 'deleted' => $deleted]);
+}
+
+// ─── Google Sign-In Auth ──────────────────────────────────────────────────────
+if ($uri === '/api/auth/google' || $uri === '/auth/google') {
+    if ($method !== 'POST') sendJson(['error' => 'Method not allowed'], 405);
+
+    $rawInput = file_get_contents('php://input');
+    $data = json_decode((string)$rawInput, true) ?? $_POST;
+
+    $email = strtolower(trim($data['email'] ?? ''));
+    $emailRegex = '/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/i';
+    if (empty($email) || !preg_match($emailRegex, $email)) {
+        sendJson(['status' => 'error', 'message' => 'Security Error: Please provide a valid Google email address (e.g. user@gmail.com).'], 422);
+    }
+
+    $name = !empty($data['name']) ? trim($data['name']) : explode('@', $email)[0];
+    $googleId = !empty($data['google_id']) ? trim($data['google_id']) : ('google_' . md5($email));
+    $avatarUrl = !empty($data['avatar_url']) ? trim($data['avatar_url']) : ('https://ui-avatars.com/api/?name=' . urlencode($name) . '&background=6366f1&color=ffffff&bold=true');
+
+    try {
+        $pdo = getDbConnection();
+        $stmt = $pdo->prepare("SELECT * FROM users WHERE email = :email OR google_id = :google_id LIMIT 1");
+        $stmt->execute([':email' => $email, ':google_id' => $googleId]);
+        $user = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        if (!$user) {
+            $insertStmt = $pdo->prepare("INSERT INTO users (name, email, google_id, avatar_url, created_at, updated_at) VALUES (:name, :email, :google_id, :avatar_url, datetime('now'), datetime('now'))");
+            $insertStmt->execute([
+                ':name' => $name,
+                ':email' => $email,
+                ':google_id' => $googleId,
+                ':avatar_url' => $avatarUrl,
+            ]);
+            $userId = (int)$pdo->lastInsertId();
+            $user = [
+                'id' => $userId,
+                'name' => $name,
+                'email' => $email,
+                'google_id' => $googleId,
+                'avatar_url' => $avatarUrl,
+            ];
+        } else {
+            $updateStmt = $pdo->prepare("UPDATE users SET name = :name, avatar_url = :avatar_url, google_id = :google_id, updated_at = datetime('now') WHERE id = :id");
+            $updateStmt->execute([
+                ':name' => $name,
+                ':avatar_url' => $avatarUrl,
+                ':google_id' => $googleId,
+                ':id' => $user['id'],
+            ]);
+            $user['name'] = $name;
+            $user['avatar_url'] = $avatarUrl;
+            $user['google_id'] = $googleId;
+        }
+
+        $token = 'nova_sanctum_token_' . bin2hex(random_bytes(16));
+
+        sendJson([
+            'status' => 'success',
+            'message' => 'Google Authentication Successful',
+            'user' => [
+                'id' => (int)$user['id'],
+                'name' => $user['name'],
+                'email' => $user['email'],
+                'avatar_url' => $user['avatar_url'],
+                'google_id' => $user['google_id'],
+            ],
+            'token' => $token,
+        ], 200);
+    } catch (Exception $e) {
+        sendJson(['status' => 'error', 'message' => 'Database error: ' . $e->getMessage()], 500);
+    }
+}
+
+// ─── Email Login ──────────────────────────────────────────────────────────────
+if ($uri === '/api/auth/login' || $uri === '/auth/login') {
+    if ($method !== 'POST') sendJson(['error' => 'Method not allowed'], 405);
+
+    $data = getRequestInput();
+    $email = strtolower(trim($data['email'] ?? ''));
+    $password = $data['password'] ?? '';
+
+    if (empty($email) || empty($password)) {
+        sendJson(['status' => 'error', 'message' => 'Email and password are required'], 422);
+    }
+
+    try {
+        $pdo = getDbConnection();
+        $stmt = $pdo->prepare("SELECT * FROM users WHERE email = :email LIMIT 1");
+        $stmt->execute([':email' => $email]);
+        $user = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        if (!$user || !password_verify($password, $user['password'] ?? '')) {
+            sendJson(['status' => 'error', 'message' => 'Invalid email or password credentials'], 401);
+        }
+
+        $token = 'nova_sanctum_token_' . bin2hex(random_bytes(16));
+
+        sendJson([
+            'status' => 'success',
+            'message' => 'Logged in successfully',
+            'user' => [
+                'id' => (int)$user['id'],
+                'name' => $user['name'],
+                'email' => $user['email'],
+                'avatar_url' => $user['avatar_url'] ?: ('https://ui-avatars.com/api/?name=' . urlencode($user['name']) . '&background=6366f1&color=ffffff&bold=true'),
+                'google_id' => $user['google_id'],
+            ],
+            'token' => $token,
+        ], 200);
+    } catch (Exception $e) {
+        sendJson(['status' => 'error', 'message' => 'Database error: ' . $e->getMessage()], 500);
+    }
+}
+
+// ─── Register ─────────────────────────────────────────────────────────────────
+if ($uri === '/api/auth/register' || $uri === '/auth/register') {
+    if ($method !== 'POST') sendJson(['error' => 'Method not allowed'], 405);
+
+    $data = getRequestInput();
+    $email = strtolower(trim($data['email'] ?? ''));
+    $name = trim($data['name'] ?? '');
+    $password = $data['password'] ?? '';
+
+    if (empty($email) || empty($name) || empty($password)) {
+        sendJson(['status' => 'error', 'message' => 'All fields (name, email, password) are required'], 422);
+    }
+
+    try {
+        $pdo = getDbConnection();
+        $stmt = $pdo->prepare("SELECT id FROM users WHERE email = :email LIMIT 1");
+        $stmt->execute([':email' => $email]);
+        if ($stmt->fetch()) {
+            sendJson(['status' => 'error', 'message' => 'An account with this email already exists'], 409);
+        }
+
+        $hash = password_hash($password, PASSWORD_BCRYPT);
+        $avatarUrl = 'https://ui-avatars.com/api/?name=' . urlencode($name) . '&background=6366f1&color=ffffff&bold=true';
+
+        $insertStmt = $pdo->prepare("INSERT INTO users (name, email, password, avatar_url, created_at, updated_at) VALUES (:name, :email, :password, :avatar_url, datetime('now'), datetime('now'))");
+        $insertStmt->execute([
+            ':name' => $name,
+            ':email' => $email,
+            ':password' => $hash,
+            ':avatar_url' => $avatarUrl,
+        ]);
+
+        $userId = (int)$pdo->lastInsertId();
+        $token = 'nova_sanctum_token_' . bin2hex(random_bytes(16));
+
+        sendJson([
+            'status' => 'success',
+            'message' => 'Registration successful',
+            'user' => [
+                'id' => $userId,
+                'name' => $name,
+                'email' => $email,
+                'avatar_url' => $avatarUrl,
+            ],
+            'token' => $token,
+        ], 201);
+    } catch (Exception $e) {
+        sendJson(['status' => 'error', 'message' => 'Database error: ' . $e->getMessage()], 500);
+    }
+}
+
+// ─── Logout ───────────────────────────────────────────────────────────────────
+if ($uri === '/api/auth/logout' || $uri === '/auth/logout') {
+    sendJson(['status' => 'success', 'message' => 'Logged out successfully'], 200);
+}
+
+// ─── Chat Completion ──────────────────────────────────────────────────────────
 if ($uri === '/api/chat' || $uri === '/chat') {
     if ($method !== 'POST') {
         sendJson(['error' => 'Method not allowed. Use POST.'], 405);
     }
 
-    $apiKey = getenv('GROQ_API_KEY') ?: ($env['GROQ_API_KEY'] ?? '');
-    if (empty($apiKey)) {
-        sendJson([
-            'reply' => "⚠️ Server Configuration Error: GROQ_API_KEY is not configured in .env. Please add your Groq API key.",
-            'error' => 'Missing GROQ_API_KEY'
-        ], 500);
-    }
+    $input = getRequestInput();
+    $userId = trim((string)($input['user_id'] ?? 'guest')) ?: 'guest';
+    $sessionId = trim((string)($input['session_id'] ?? 'default')) ?: 'default';
 
-    // Retrieve parameters from $_POST or JSON body
-    $contentType = $_SERVER['CONTENT_TYPE'] ?? '';
-    $userMessage = '';
-    $model = 'openai/gpt-oss-120b';
-    $systemPrompt = 'You are Nova, an advanced, highly capable, intelligent, and friendly AI assistant created by Sarvaiya Urmila B. You provide well-structured, clean, insightful answers with rich markdown formatting, clear code blocks with syntax highlighting language identifiers, bullet lists, bold highlights, and helpful explanations. Always be polite, professional, and directly address the user inquiry. Mention your creator Sarvaiya Urmila B. when asked about your identity.';
-    $history = [];
-
-    if (str_contains($contentType, 'application/json')) {
-        $jsonInput = json_decode(file_get_contents('php://input'), true) ?? [];
-        $userMessage = $jsonInput['message'] ?? '';
-        $model = $jsonInput['model'] ?? $model;
-        if (!empty($jsonInput['system_prompt'])) {
-            $systemPrompt = $jsonInput['system_prompt'];
-        }
-        if (!empty($jsonInput['history'])) {
-            if (is_array($jsonInput['history'])) {
-                $history = $jsonInput['history'];
-            } elseif (is_string($jsonInput['history'])) {
-                $parsed = json_decode($jsonInput['history'], true);
-                if (is_array($parsed)) $history = $parsed;
-            }
-        }
-    } else {
-        $userMessage = $_POST['message'] ?? '';
-        $model = $_POST['model'] ?? $model;
-        if (!empty($_POST['system_prompt'])) {
-            $systemPrompt = $_POST['system_prompt'];
-        }
-        if (!empty($_POST['history'])) {
-            if (is_array($_POST['history'])) {
-                $history = $_POST['history'];
-            } elseif (is_string($_POST['history'])) {
-                $parsed = json_decode($_POST['history'], true);
-                if (is_array($parsed)) $history = $parsed;
-            }
-        }
-    }
-
-    // Fallback if an unsupported model was passed
-    $validModelIds = ['openai/gpt-oss-120b', 'qwen/qwen3.6-27b', 'openai/gpt-oss-20b', 'groq/compound', 'groq/compound-mini'];
-    if (!in_array($model, $validModelIds)) {
-        $model = 'openai/gpt-oss-120b';
-    }
-
-    // Handle uploaded file
-    $fileContent = '';
-    $fileName = '';
     if (!empty($_FILES['file']) && $_FILES['file']['error'] === UPLOAD_ERR_OK) {
-        $file = $_FILES['file'];
-        $fileName = $file['name'];
-        $filePath = $file['tmp_name'];
-        $extension = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
-
-        if (in_array($extension, ['txt', 'csv', 'json', 'md', 'xml', 'html', 'js', 'ts', 'jsx', 'tsx', 'php', 'py', 'java', 'c', 'cpp', 'css', 'sql', 'sh', 'env', 'yaml', 'yml'])) {
-            $fileContent = @file_get_contents($filePath);
-            if (strlen($fileContent) > 50000) {
-                $fileContent = substr($fileContent, 0, 50000) . "\n... [Content truncated due to size limit]";
-            }
-        } elseif ($extension === 'docx') {
-            $fileContent = extractDocxText($filePath);
-        } elseif ($extension === 'pdf') {
-            $fileContent = extractPdfText($filePath);
-        } else {
-            $fileContent = "[Attached file: " . htmlspecialchars($fileName) . " (" . $file['size'] . " bytes)]";
+        $docService = new DocumentService();
+        $uploadRes = $docService->uploadDocument(
+            $userId,
+            $sessionId,
+            $_FILES['file']['tmp_name'],
+            $_FILES['file']['name']
+        );
+        if (!$uploadRes['ok']) {
+            sendJson([
+                'status' => 'error',
+                'reply' => '⚠️ Document Error: ' . $uploadRes['message'],
+                'error' => $uploadRes['message'],
+            ], $uploadRes['status_code']);
         }
     }
 
-    // Combine user message and extracted file content
-    $currentTurnContent = trim($userMessage);
-    if (!empty($fileContent)) {
-        $currentTurnContent .= "\n\n📄 **Attached Document / File (" . $fileName . "):**\n```\n" . $fileContent . "\n```";
-    }
-
-    if (empty($currentTurnContent) && empty($history)) {
-        sendJson(['error' => 'Message or file is required'], 400);
-    }
-
-    // Construct OpenAI-compatible messages payload for Groq
-    $groqMessages = [];
-    $groqMessages[] = [
-        'role' => 'system',
-        'content' => $systemPrompt
-    ];
-
-    // Append conversation history if provided
-    if (!empty($history)) {
-        // Keep up to 20 recent messages for optimal context window
-        $recentHistory = array_slice($history, -20);
-        foreach ($recentHistory as $msg) {
-            $role = ($msg['sender'] ?? '') === 'user' ? 'user' : 'assistant';
-            $text = trim($msg['text'] ?? '');
-            if (!empty($text)) {
-                $groqMessages[] = [
-                    'role' => $role,
-                    'content' => $text
-                ];
-            }
-        }
-    }
-
-    // Append the current turn if not already in history
-    if (!empty($currentTurnContent)) {
-        $groqMessages[] = [
-            'role' => 'user',
-            'content' => $currentTurnContent
-        ];
-    }
-
-    // Prepare Groq API Request
-    $postData = [
-        'model' => $model,
-        'messages' => $groqMessages,
-        'temperature' => 0.7,
-        'max_tokens' => 4096,
-        'top_p' => 0.95
-    ];
-
-    $ch = curl_init('https://api.groq.com/openai/v1/chat/completions');
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_POST => true,
-        CURLOPT_HTTPHEADER => [
-            'Content-Type: application/json',
-            'Authorization: Bearer ' . $apiKey
-        ],
-        CURLOPT_POSTFIELDS => json_encode($postData),
-        CURLOPT_TIMEOUT => 60,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => 0
-    ]);
-
-    $response = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-
-    if ($curlError) {
-        sendJson([
-            'reply' => "⚠️ Connection Error to Groq AI: " . $curlError . ". Please check internet connection.",
-            'error' => $curlError
-        ], 500);
-    }
-
-    $responseData = json_decode($response, true);
-
-    if ($httpCode >= 200 && $httpCode < 300 && isset($responseData['choices'][0]['message']['content'])) {
-        $rawReply = $responseData['choices'][0]['message']['content'];
-
-        // Clean any chain-of-thought think tags
-        $cleanReply = preg_replace('/<think>.*?<\/think>/si', '', $rawReply);
-        $cleanReply = preg_replace('/<think>.*$/si', '', $cleanReply);
-        $cleanReply = trim($cleanReply);
-
-        sendJson([
-            'reply' => $cleanReply,
-            'model' => $model,
-            'usage' => $responseData['usage'] ?? null
-        ], 200);
-    }
-
-    // Handle Groq Error
-    $errorMessage = $responseData['error']['message'] ?? 'Unknown error occurred from Groq API';
-    sendJson([
-        'reply' => "⚠️ AI Service Error: " . $errorMessage,
-        'error' => $errorMessage,
-        'status_code' => $httpCode
-    ], $httpCode >= 400 ? $httpCode : 500);
+    $logger = new ChatLogger();
+    $manager = new ChatManager($logger);
+    $result = $manager->handleChat($input);
+    sendJson($result['body'], $result['http_code']);
 }
 
-// ─── Default 404 handler ───────────────────────────────────────────────────────
+// ─── Default 404 ──────────────────────────────────────────────────────────────
 sendJson([
     'error' => 'Endpoint not found',
     'requested_uri' => $uri,
-    'supported_endpoints' => ['/api/health', '/api/chat', '/api/models']
+    'supported_endpoints' => [
+        '/api/health',
+        '/api/models',
+        '/api/chat',
+        '/api/nlp/analyze',
+        '/api/documents/upload',
+        '/api/documents/status',
+        '/api/documents/remove',
+        '/api/auth/google',
+        '/api/auth/login',
+        '/api/auth/register',
+        '/api/auth/logout',
+    ],
 ], 404);
