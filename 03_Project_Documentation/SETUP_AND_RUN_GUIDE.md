@@ -10,11 +10,10 @@ Follow these steps to configure and run the submitted source code (`01_Source_Co
 - **Python 3.10+** (tested on Python 3.13) & `pip`
 - **Node.js 18+** & `npm`
 - **Groq API Key** (`GROQ_API_KEY`) for LLM inference
-- *(Optional)* **Gemini API Key** (`GEMINI_API_KEY`) for low-confidence handwritten PDF OCR fallback
 
 ---
 
-## Step 1: Configure & Install Python NLP/OCR Service
+## Step 1: Configure & Install Python NLP & Document Processing Service
 
 ```powershell
 cd 01_Source_Code\chatbot-nlp-service
@@ -35,12 +34,8 @@ Create `.env` from `.env.example`:
 copy .env.example .env
 ```
 
-Edit `.env` (optional `GEMINI_API_KEY` for handwriting OCR fallback):
+Edit `.env` as needed:
 ```env
-GEMINI_API_KEY=
-GEMINI_VISION_MODEL=gemini-3.8-flash
-OCR_CONFIDENCE_THRESHOLD=0.72
-OCR_VISION_TIMEOUT_SECONDS=30
 NLP_SERVICE_HOST=127.0.0.1
 NLP_SERVICE_PORT=5001
 ```

@@ -8,7 +8,7 @@ All results below were directly executed and observed against the final project 
 
 | Suite | Command | Result |
 | :--- | :--- | :--- |
-| **Python NLP, OCR & RAG Unit Tests** | `python -m unittest discover -s "d:\ai chatbot\chatbot-nlp-service\tests" -v` | **14 / 14 Passed** (22.421s) |
+| **Python NLP, Document Processing & RAG Unit Tests** | `python -m unittest discover -s "d:\ai chatbot\chatbot-nlp-service\tests" -v` | **14 / 14 Passed** (22.421s) |
 | **PHP OOP Service Unit Tests** | `php "d:\ai chatbot\chatbot-backend\tests\run_nova_tests.php"` | **7 / 7 Passed** (0 Failed) |
 | **Frontend TypeScript Check** | `npx tsc --noEmit` (in `chatbot-ui`) | **0 Errors** |
 | **Live End-to-End HTTP Suite (with Groq AI)** | `$env:RUN_LIVE_AI="1"; python "d:\ai chatbot\chatbot-nlp-service\tests\e2e_task6_suite.py"` | **All Checks Passed** (21s) |
@@ -43,20 +43,15 @@ All results below were directly executed and observed against the final project 
 - **User & Session Isolation**: Verified `other@gmail.com` cannot access `test@gmail.com`'s uploaded document, and `/api/documents/remove` cleanly deletes session documents.
 - **RAG Inflected Query Normalization**: Verified `test_rag_normalization_with_inflected_query` retrieves target chunks across inflected word forms.
 
-### D. OCR Testing (`RapidOCR + Confidence Tracking + Gemini Vision Fallback`)
-- **Printed Scanned PDF**: `test_scanned_pdf_ocr_extraction` and `test_printed_scanned_pdf_skips_gemini_when_confidence_high` passed with `ocr_used=True`, `ocr_confidence >= 0.72`, `ocr_engine="rapidocr"`, and 0 Gemini Vision calls.
-- **Handwritten Scanned PDF (`one1.pdf`)**: RapidOCR measured `avg_confidence = 0.5938` (`< 0.72`) and flagged `fallback_triggered=True`. Mocked Gemini Vision fallback passed full extraction + RAG `"What is YACC?"` retrieval (`test_low_confidence_handwritten_pdf_triggers_gemini_fallback_and_rag`).
-
-### E. Error Handling & Input Validation (`PHP Unit Tests + E2E`)
+### D. Error Handling & Input Validation (`PHP Unit Tests + E2E`)
 - **Empty & Oversized Messages**: Empty `""` / `"   "` (with or without `history`) rejected with HTTP `400`; `> 16,000` chars rejected with HTTP `422`.
 - **Malformed JSON Request Body**: Returns HTTP `400` with `"Malformed JSON request body..."`.
 - **Invalid & Empty File Uploads**: `.exe` file rejected (`422 Unsupported file type`); 0-byte file rejected.
-- **Missing API Keys & Provider Errors**: Tested missing `GROQ_API_KEY` (`GroqAIClient`), missing `GEMINI_API_KEY` (`GeminiVisionOCR`), mocked HTTP `429` rate limit, mocked `TimeoutError`, and PHP `NLPClient` fallback when Python service is unreachable.
+- **Missing API Keys & Provider Errors**: Tested missing `GROQ_API_KEY` (`GroqAIClient`), mocked HTTP `429` rate limit, mocked `TimeoutError`, and PHP `NLPClient` fallback when Python service is unreachable.
 
 ---
 
 ## 3. Untested / Environment-Dependent Items (Reported Honestly)
 
-- **Live Gemini Vision API Transcription**: `GEMINI_API_KEY` is intentionally not bundled in the repository; therefore, live Gemini Vision calls were not executed against Google's API (verified via mocked Gemini responses and live missing-key fallback handling).
 - **Native Android / iOS Device Build**: Verified on Web (`npx tsc --noEmit` + Metro web bundling + HTTP endpoints); physical Android/iOS Expo Go runtime was not executed in this environment.
 - **ESLint**: `npx eslint .` on `chatbot-ui` reports pre-existing React Compiler / hook/lint warnings in legacy sections of `src/app/index.tsx` and `src/hooks/use-color-scheme.web.ts`, though TypeScript and Metro bundling pass with 0 errors.
